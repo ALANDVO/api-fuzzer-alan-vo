@@ -282,22 +282,21 @@ class FuzzRunner:
             task_id = task.apply_async()
             task_ids.append(task_id)
 
-        # Collect results as tasks complete
+        # Collect results as tasks complete, preserving submission order.
+        # run() blocks until a task is ready, so no busy-wait polling is needed.
         completed = 0
-        while completed < total_cases:
-            for ti in list(task_ids):
-                if ti.ready():
-                    try:
-                        result = ti.get()
-                        if result is not None:
-                            results[len(results)] = result
-                    except Exception as e:
-                        import logging
-                        logging.getLogger(__name__).error(f"Celery task {ti.id} failed: {e}")
-                    completed += 1
-                    task_ids.remove(ti)
-            if task_ids:
-                asyncio.sleep(0.1)
+        while task_ids:
+            ti = task_ids.pop(0)
+            try:
+                result = ti.get()
+                if result is not None:
+                    results[completed] = result
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).error(f"Celery task {ti.id} failed: {e}")
+            completed += 1
+            if completed < total_cases:
+                await asyncio.sleep(0)
 
         # Convert dict values to list preserving submission order
         final_results: List[Dict[str, Any]] = []
@@ -306,6 +305,7 @@ class FuzzRunner:
                 final_results.append(results[idx])
 
         # Persist results in transaction
+        db = get_db()
         with db.get_connection() as conn:
             # Update job status incrementally as results complete
             passed = sum(1 for r in final_results if r["severity"] == "pass")
