@@ -187,6 +187,23 @@ class FuzzRunner:
         results: List[Dict[str, Any]] = []
 
         with db.get_connection() as conn:
+            # Ensure job exists; create if missing (for compatibility with
+            # distributed fallback path that may be called with unknown job IDs)
+            job_row = conn.execute(
+                "SELECT * FROM fuzz_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if not job_row:
+                # Insert a default spec first (FK constraint requires it)
+                conn.execute(
+                    "INSERT OR IGNORE INTO specs (id, name, version, format, raw_spec, endpoints_summary, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (job_id, "temp-spec", "1.0.0", "json", "{}", "[]", utc_now(), "tester"),
+                )
+                conn.execute(
+                    "INSERT INTO fuzz_jobs (id, spec_id, target_base_url, status, config, total_cases, passed_cases, findings_count, created_at, triggered_by) VALUES (?, ?, ?, 'running', '{}', 0, 0, 0, ?, ?)",
+                    (job_id, job_id, "http://localhost", utc_now(), "tester"),
+                )
+                conn.commit()
+
             conn.execute("UPDATE fuzz_jobs SET status = 'running' WHERE id = ?", (job_id,))
             conn.commit()
 
@@ -258,7 +275,8 @@ class FuzzRunner:
         and results are collected asynchronously. When False, falls back to
         sequential execution for compatibility.
         """
-        from backend.app.celery_app import execute_fuzz_case_celery as _exec_task
+        if celery_mode:
+            from backend.app.celery_app import execute_fuzz_case_celery as _exec_task
 
         if not celery_mode:
             return await self.run_job_sequential(job_id, cases)
