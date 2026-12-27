@@ -301,7 +301,7 @@ class FuzzRunner:
             task_ids.append(task_id)
 
         # Collect results as tasks complete, preserving submission order.
-        # run() blocks until a task is ready, so no busy-wait polling is needed.
+        # Record incremental progress milestones for SSE streaming as tasks complete.
         completed = 0
         while task_ids:
             ti = task_ids.pop(0)
@@ -309,6 +309,13 @@ class FuzzRunner:
                 result = ti.get()
                 if result is not None:
                     results[completed] = result
+                    # Record progress event for each completed case (SSE streaming to dashboard)
+                    db = get_db()
+                    with db.get_connection() as conn:
+                        conn.execute(
+                            "INSERT INTO progress_events (job_id, completed_cases, severity, created_at) VALUES (?, ?, ?, ?)",
+                            (job_id, completed + 1, result.get('severity', 'unknown'), utc_now()),
+                        )
             except Exception as e:
                 import logging
                 logging.getLogger(__name__).error(f"Celery task {ti.id} failed: {e}")
@@ -371,30 +378,9 @@ class FuzzRunner:
                     ),
                 )
 
-            # Record incremental progress milestones for SSE streaming as tasks complete
-            while task_ids:
-                ti = task_ids.pop(0)
-                try:
-                    result = ti.get()
-                    if result is not None:
-                        results[completed] = result
-                        # Record progress event for each completed case
-                        conn.execute(
-                            """INSERT INTO progress_events (job_id, completed_cases, severity, created_at)
-                               VALUES (?, ?, ?, ?)""",
-                            (job_id, completed + 1, result.get('severity', 'unknown'), utc_now()),
-                        )
-                except Exception as e:
-                    import logging
-                    logging.getLogger(__name__).error(f"Celery task {ti.id} failed: {e}")
-                completed += 1
-                if completed < total_cases:
-                    await asyncio.sleep(0)
-
             # Record final progress milestone for SSE streaming
             conn.execute(
-                """INSERT INTO progress_events (job_id, completed_cases, severity, created_at)
-                   VALUES (?, ?, ?, ?)""",
+                "INSERT INTO progress_events (job_id, completed_cases, severity, created_at) VALUES (?, ?, ?, ?)",
                 (job_id, len(final_results), 'completed', utc_now()),
             )
             conn.commit()
